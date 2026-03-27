@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>雙人分屏俄羅斯方塊</title>
+  <style>
+    :root{--bg:#0b1220;--panel:#0f1724;--hud:#0b1220;--accent:#22d3ee}
+    *{box-sizing:border-box}
+    body{margin:0;background:linear-gradient(160deg,#061021,#071423);color:#e6eef8;font-family:system-ui,Segoe UI,Roboto,Arial;display:flex;align-items:center;justify-content:center;min-height:100vh}
+    .app{width:min(1200px,96vw);}
+    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+    .controls{display:flex;gap:8px}
+    .controls input{background:#071122;border:1px solid #223142;color:#d7eef8;padding:6px 8px;border-radius:8px}
+    button{background:#133241;border:1px solid #2a4a63;color:#d7eef8;padding:8px 10px;border-radius:8px;cursor:pointer}
+    .boards{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .board{display:grid;grid-template-columns:auto 1fr;gap:12px;background:var(--panel);padding:12px;border-radius:12px;border:1px solid #1b2b3a}
+    .hud{min-width:160px;display:grid;gap:8px}
+    .card{background:#08131d;border:1px solid #162634;padding:10px;border-radius:8px}
+    canvas{background:linear-gradient(#061022,#081424);border-radius:8px;display:block}
+    .title{font-weight:800}
+    .footer{margin-top:10px;font-size:13px;opacity:.85;text-align:center}
+    .toast{position:fixed;top:18px;left:50%;transform:translateX(-50%);background:#07202b;padding:10px 14px;border-radius:10px;border:1px solid #123;opacity:0;pointer-events:none;transition:opacity .25s}
+    .toast.show{opacity:1}
+    .small{font-size:12px;opacity:.8}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="title">雙人分屏俄羅斯方塊</div>
+      <div class="controls">
+        <label class="small">Seed <input id="seedInput" type="number" value="12345" /></label>
+        <label class="small">Gravity(ms) <input id="gravityInput" type="number" value="800" /></label>
+        <button id="startBtn">開始/重開 </button>
+        <button id="pauseBtn">暫停/繼續 </button>
+      </div>
+    </header>
+
+    <section class="boards">
+      <div class="board">
+        <div class="hud">
+          <div class="card title">玩家 1</div>
+          <div class="card"><div class="small">分數</div><div id="scoreL" style="font-weight:800;font-size:20px">0</div></div>
+          <div class="card"><div class="small">消行</div><div id="linesL" style="font-weight:800;font-size:20px">0</div></div>
+          <div class="card"><div class="small">下一個</div><canvas id="nextL" width="100" height="80"></canvas></div>
+          <div class="card small">操作：A/D 左右、S 下、W 旋轉、C 瞬降、Enter 重開</div>
+        </div>
+        <canvas id="boardL" width="240" height="480"></canvas>
+      </div>
+
+      <div class="board">
+        <div class="hud">
+          <div class="card title">玩家 2</div>
+          <div class="card"><div class="small">分數</div><div id="scoreR" style="font-weight:800;font-size:20px">0</div></div>
+          <div class="card"><div class="small">消行</div><div id="linesR" style="font-weight:800;font-size:20px">0</div></div>
+          <div class="card"><div class="small">下一個</div><canvas id="nextR" width="100" height="80"></canvas></div>
+          <div class="card small">操作：←/→ 左右、↓ 下、↑ 旋轉、Right Shift 瞬降</div>
+        </div>
+        <canvas id="boardR" width="240" height="480"></canvas>
+      </div>
+    </section>
+
+    <div class="footer">每位玩家使用相同 Seed 初始化的 7-bag，序列內容一致（各自獨立消耗）。</div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+<script>
+// ---------- 工具 ----------
+function mulberry32(a){return function(){var t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296}}
+function shuffledBag(rng){const bag=['I','O','T','S','Z','J','L'];for(let i=bag.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));[bag[i],bag[j]]=[bag[j],bag[i]];}return bag}
+function toast(msg){const t=document.getElementById('toast');t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1000);} 
+
+// ---------- 方塊定義 ----------
+const SHAPES = {
+  'I': [[1,1,1,1]],
+  'O': [[1,1],[1,1]],
+  'T': [[0,1,0],[1,1,1]],
+  'S': [[0,1,1],[1,1,0]],
+  'Z': [[1,1,0],[0,1,1]],
+  'J': [[1,0,0],[1,1,1]],
+  'L': [[0,0,1],[1,1,1]],
+};
+const COLORS = {'I':'#4fd1c5','O':'#fbbf24','T':'#a78bfa','S':'#34d399','Z':'#f87171','J':'#60a5fa','L':'#fb923c'};
+
+function cloneShape(sh){return sh.map(r=>r.slice());}
+function rotate(mat){const h=mat.length,w=mat[0].length;const res=Array.from({length:w},()=>Array(h).fill(0));for(let y=0;y<h;y++)for(let x=0;x<w;x++)res[x][h-1-y]=mat[y][x];return res}
+
+// ---------- 玩家類（包含獨立但相同seed的序列） ----------
+class Player{
+  constructor(ctx,nextCtx){
+    this.ctx=ctx; this.nextCtx=nextCtx; this.cols=10; this.rows=20; this.block=24;
+    this.resetBoard(); this.resetStat(); this.active=null; this.next=null; this.x=3; this.y=0; this.ghostY=0;
+    this.dropInterval=800; this.dropAcc=0; this.alive=true; this.paused=false;
+    this.rng=null; this.queue=[]; this.qi=0;
+  }
+  resetBoard(){this.grid=Array.from({length:this.rows},()=>Array(this.cols).fill(0));}
+  resetStat(){this.score=0;this.lines=0;}
+  initSeed(seed){this.rng = mulberry32(Number(seed)>>>0); this.queue=[]; this.qi=0;}
+  ensureQueue(n=1){ while(this.queue.length - this.qi < n){ this.queue.push(...shuffledBag(this.rng)); } }
+  nextFromQueue(){ this.ensureQueue(1); return this.queue[this.qi++]; }
+  setNext(piece){ this.next=piece; this.drawNext(); }
+  drawNext(){ const c=this.nextCtx; c.clearRect(0,0,c.canvas.width,c.canvas.height); if(!this.next) return; const s=18; const m=SHAPES[this.next]; c.save(); c.translate((c.canvas.width - m[0].length*s)/2,10); m.forEach((row,y)=>row.forEach((v,x)=>{ if(v){ c.fillStyle=COLORS[this.next]; c.fillRect(x*s,y*s,s-2,s-2); c.strokeStyle='rgba(0,0,0,.3)'; c.strokeRect(x*s+0.5,y*s+0.5,s-3,s-3); } })); c.restore(); }
+  
+    spawnFromNext(){
+  const piece = this.next ?? this.nextFromQueue();
+  this.active = { type: piece, shape: cloneShape(SHAPES[piece]) };
+  this.x = Math.floor((this.cols - this.active.shape[0].length)/2);
+  this.y = 0;
+
+  // ★ 當新方塊一生成就撞到已存在方塊 => 輸
+  if(this.collide(this.x, this.y, this.active.shape)){
+      this.alive = false;   // 設為死亡
+      this.active = null;   // 防止繼續操作
+      return;               // 不載入下一個
+  }
+
+  this.updateGhost();
+  this.setNext(this.nextFromQueue()); // 預載下一個
+}
+
+
+  collide(nx,ny,shape){ for(let y=0;y<shape.length;y++) for(let x=0;x<shape[0].length;x++) if(shape[y][x]){ const gx=nx+x, gy=ny+y; if(gx<0||gx>=this.cols||gy>=this.rows) return true; if(gy>=0 && this.grid[gy][gx]) return true; } return false; }
+  lock(){ const s=this.active.shape; for(let y=0;y<s.length;y++) for(let x=0;x<s[0].length;x++) if(s[y][x]){ const gx=this.x+x, gy=this.y+y; if(gy>=0) this.grid[gy][gx]=this.active.type; }
+    const cleared = this.clearLines(); this.score += [0,100,300,500,800][cleared]||0; this.lines += cleared; this.active=null; this.updateGhost(); }
+  clearLines(){ let cnt=0; outer: for(let y=this.rows-1;y>=0;y--){ if(this.grid[y].every(v=>v)){ this.grid.splice(y,1); this.grid.unshift(Array(this.cols).fill(0)); cnt++; y++; } } return cnt; }
+  tryMove(dx,dy){ if(!this.active||!this.alive||this.paused) return; if(!this.collide(this.x+dx,this.y+dy,this.active.shape)){ this.x+=dx; this.y+=dy; this.updateGhost(); } }
+  tryRotate(){ if(!this.active||!this.alive||this.paused) return; const r=rotate(this.active.shape); const kicks=[0,-1,1,-2,2]; for(const k of kicks){ if(!this.collide(this.x+k,this.y,r)){ this.active.shape=r; this.x+=k; this.updateGhost(); return; } } }
+  hardDrop(){ if(!this.active||!this.alive||this.paused) return; while(!this.collide(this.x,this.y+1,this.active.shape)) this.y++; this.tick(true); }
+  update(dt,gravity){ if(!this.active||!this.alive||this.paused) return; this.dropInterval = gravity; this.dropAcc += dt; if(this.dropAcc >= this.dropInterval){ this.dropAcc = 0; this.tick(false); } }
+  tick(forceLock){ if(!this.active) return; if(!forceLock && !this.collide(this.x,this.y+1,this.active.shape)){ this.y++; this.updateGhost(); return; } // lock
+    this.lock(); this.spawnFromNext(); updateUI(); }
+  updateGhost(){ if(!this.active){ this.ghostY=0; return; } let gy=this.y; while(!this.collide(this.x,gy+1,this.active.shape)) gy++; this.ghostY = gy; }
+  draw(){ const c=this.ctx, s=this.block; c.clearRect(0,0,c.canvas.width,c.canvas.height);
+    // 網格背景
+    c.save(); c.strokeStyle='rgba(255,255,255,0.03)'; for(let x=0;x<=this.cols;x++){ c.beginPath(); c.moveTo(x*s,0); c.lineTo(x*s,this.rows*s); c.stroke(); } for(let y=0;y<=this.rows;y++){ c.beginPath(); c.moveTo(0,y*s); c.lineTo(this.cols*s,y*s); c.stroke(); } c.restore();
+    // 已鎖定方塊
+    for(let y=0;y<this.rows;y++) for(let x=0;x<this.cols;x++){ const t=this.grid[y][x]; if(t){ this.drawBlock(x,y,t); } }
+    // 幽靈
+    if(this.active){ c.save(); c.globalAlpha=0.25; const sH=this.active.shape; for(let y=0;y<sH.length;y++) for(let x=0;x<sH[0].length;x++) if(sH[y][x]) this.drawBlock(this.x+x,this.ghostY+y,this.active.type); c.restore(); }
+    // active
+    if(this.active){ const sH=this.active.shape; for(let y=0;y<sH.length;y++) for(let x=0;x<sH[0].length;x++) if(sH[y][x]) this.drawBlock(this.x+x,this.y+y,this.active.type); }
+  }
+  drawBlock(x,y,t){ const c=this.ctx, s=this.block; const px=x*s, py=y*s; c.save(); const grad=c.createLinearGradient(px,py,px,py+s); grad.addColorStop(0,COLORS[t]); grad.addColorStop(1,'#061021'); c.fillStyle=grad; c.fillRect(px+1,py+1,s-2,s-2); c.lineWidth=1; c.strokeStyle='rgba(0,0,0,0.35)'; c.strokeRect(px+0.5,py+0.5,s-1,s-1); c.restore(); }
+}
+
+// ---------- 介面與遊戲管理 ----------
+const canvasL = document.getElementById('boardL'); const canvasR = document.getElementById('boardR'); const nextL = document.getElementById('nextL'); const nextR = document.getElementById('nextR');
+const ctxL = canvasL.getContext('2d'); const ctxR = canvasR.getContext('2d'); const nctxL = nextL.getContext('2d'); const nctxR = nextR.getContext('2d');
+const pL = new Player(ctxL,nctxL); const pR = new Player(ctxR,nctxR);
+
+let gravity = 800; let running=false; let paused=false; let lastTime=0;
+
+function updateUI(){ document.getElementById('scoreL').textContent = pL.score; document.getElementById('linesL').textContent = pL.lines; document.getElementById('scoreR').textContent = pR.score; document.getElementById('linesR').textContent = pR.lines; }
+
+
+function startGame(){ const seed = Math.floor(Math.random() * 1e9); // 隨機 Seed
+document.getElementById('seedInput').value = seed; // 可選：更新畫面上的 Seed 顯示
+// 初始化玩家 RNG/隊列
+  gravity = Number(document.getElementById('gravityInput').value) || 800;
+pL.initSeed(seed); 
+pR.initSeed(seed);
+
+
+
+  // 重置棋盤與數值
+  pL.resetBoard(); pR.resetBoard(); pL.resetStat(); pR.resetStat(); pL.alive=true; pR.alive=true; pL.paused=false; pR.paused=false; pL.active=null; pR.active=null; pL.dropAcc=0; pR.dropAcc=0;
+  // 預載下一個
+  pL.setNext(pL.nextFromQueue()); pR.setNext(pR.nextFromQueue());
+  // spawn
+  pL.spawnFromNext(); pR.spawnFromNext();
+  updateUI(); lastTime = performance.now(); running = true; paused = false; toast('開始（Seed '+seed+'）'); requestAnimationFrame(loop);
+}
+
+function togglePause(){ if(!running) return; paused = !paused; pL.paused = paused; pR.paused = paused; toast(paused ? '暫停' : '繼續'); }
+
+function loop(t){ if(!running) return; const dt = t - lastTime; lastTime = t; if(!paused){ pL.update(dt,gravity); pR.update(dt,gravity); }
+  pL.draw(); pR.draw(); updateUI();
+  if(!pL.alive && !pR.alive){ running=false; toast('雙方皆頂格，平手！'); }
+  else if(!pL.alive){ running=false; toast('玩家 2 勝利！'); }
+  else if(!pR.alive){ running=false; toast('玩家 1 勝利！'); }
+  if(running) requestAnimationFrame(loop);
+}
+
+// ---------- 操作 ----------
+window.addEventListener('keydown',(e)=>{ if(e.repeat) return;
+  // Player 1 controls
+  if(e.key==='a' || e.key==='A'){ pL.tryMove(-1,0); return; }
+  if(e.key==='d' || e.key==='D'){ pL.tryMove(1,0); return; }
+  if(e.key==='s' || e.key==='S'){ pL.tryMove(0,1); return; }
+  if(e.key==='w' || e.key==='W'){ pL.tryRotate(); return; }
+  if(e.key==='c' || e.key==='C'){ pL.hardDrop(); return; }
+  // Player 2 controls
+  if(e.code==='ArrowLeft'){ pR.tryMove(-1,0); return; }
+  if(e.code==='ArrowRight'){ pR.tryMove(1,0); return; }
+  if(e.code==='ArrowDown'){ pR.tryMove(0,1); return; }
+  if(e.code==='ArrowUp'){ pR.tryRotate(); return; }
+  if(e.code==='ShiftRight'){ pR.hardDrop(); return; }
+  // System
+  if(e.code==='Space'){ togglePause(); e.preventDefault(); }
+});
+
+// ---------- UI hooks ----------
+document.getElementById('startBtn').addEventListener('click', startGame);
+document.getElementById('pauseBtn').addEventListener('click', togglePause);
+document.getElementById('gravityInput').addEventListener('change', () => {
+  gravity = Number(document.getElementById('gravityInput').value) || 800;
+  toast('重力已更新為 ' + gravity + 'ms');
+});
+
+
+// ---------- 頁面啟動：自動開始以避免 "沒有掉落" 問題 ----------
+startGame();
+
+</script>
+</body>
+</html>
